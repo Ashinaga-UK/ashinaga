@@ -5,23 +5,24 @@
 set -euo pipefail
 
 ENVIRONMENT="${1:?environment (test or prod)}"
-DB_TASK="${2:?task (migrate, bootstrap, or populate)}"
+DB_TASK="${2:?task (migrate, bootstrap, populate, or restore)}"
+# Staff email for bootstrap, scholar email for restore.
 STAFF_EMAIL="${3:-}"
 AWS_REGION="${AWS_REGION:-eu-west-3}"
 PROJECT="ashinaga-db-tasks-${ENVIRONMENT}"
 BUCKET="ashinaga-db-tasks-${ENVIRONMENT}"
 
 case "$DB_TASK" in
-  migrate|bootstrap|populate) ;;
+  migrate|bootstrap|populate|restore) ;;
   *)
     echo "Unknown database task: ${DB_TASK}" >&2
     exit 1
     ;;
 esac
 
-if [ "$DB_TASK" = "bootstrap" ]; then
+if [ "$DB_TASK" = "bootstrap" ] || [ "$DB_TASK" = "restore" ]; then
   if [[ ! "$STAFF_EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-    echo "Invalid staff email: ${STAFF_EMAIL}" >&2
+    echo "Invalid email: ${STAFF_EMAIL}" >&2
     exit 1
   fi
 fi

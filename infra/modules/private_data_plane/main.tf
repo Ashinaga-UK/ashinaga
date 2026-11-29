@@ -20,7 +20,7 @@ variable "vpc_cidr_block" {
 }
 
 variable "public_subnet_ids" {
-  description = "Default public subnet IDs. The NAT gateway is placed in one of these. Their route table is not modified."
+  description = "Default public subnet IDs. The NAT instance is placed in one of these. Their route table is not modified."
   type        = list(string)
 }
 
@@ -117,8 +117,35 @@ resource "aws_subnet" "private" {
   }
 }
 
-resource "aws_eip" "nat" {
-  domain = "vpc"
+# A NAT instance, not a managed NAT gateway. A gateway costs about $35 a month
+# per environment before data, which nearly doubled the bill. This t4g.nano is
+# about $3 a month plus its public IPv4. Only Resend and the CodeBuild package
+# installs leave through it: S3 uses the gateway endpoint and RDS stays in the VPC.
+# If the instance is lost, email sending stops; database traffic does not.
+data "aws_ssm_parameter" "nat_ami" {
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+}
+
+resource "aws_security_group" "nat" {
+  name_prefix = "${var.project_name}-nat-${var.environment}-"
+  description = "NAT instance for the ${var.environment} private subnets"
+  vpc_id      = var.vpc_id
+
+  ingress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = var.private_subnet_cidrs
+    description = "Traffic from the ${var.environment} private subnets"
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+    description = "Forwarded traffic to the internet"
+  }
 
   tags = {
     Name        = "${var.project_name}-nat-${var.environment}"
@@ -126,9 +153,40 @@ resource "aws_eip" "nat" {
   }
 }
 
-resource "aws_nat_gateway" "this" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = local.nat_public_subnet_id
+resource "aws_instance" "nat" {
+  ami                         = data.aws_ssm_parameter.nat_ami.value
+  instance_type               = "t4g.nano"
+  subnet_id                   = local.nat_public_subnet_id
+  vpc_security_group_ids      = [aws_security_group.nat.id]
+  associate_public_ip_address = true
+  source_dest_check           = false
+  user_data_replace_on_change = true
+
+  # iptables-services loads its own REJECT rules on start, so flush after starting
+  # it and save. The security group above is the only filter.
+  user_data = <<-EOT
+    #!/bin/bash
+    set -euo pipefail
+    dnf install -y iptables-services
+    echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-nat.conf
+    sysctl --system
+    systemctl enable --now iptables
+    IFACE=$(ip route show default | awk '{print $5; exit}')
+    iptables -F
+    iptables -t nat -F
+    iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
+    service iptables save
+  EOT
+
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 8
+    encrypted   = true
+  }
 
   tags = {
     Name        = "${var.project_name}-nat-${var.environment}"
@@ -136,9 +194,12 @@ resource "aws_nat_gateway" "this" {
   }
 
   lifecycle {
+    # A new AL2023 release must not replace the instance on the next apply.
+    ignore_changes = [ami]
+
     precondition {
       condition     = contains(keys(local.public_subnet_by_az), local.private_azs[0])
-      error_message = "No default public subnet in ${local.private_azs[0]} for the NAT gateway."
+      error_message = "No default public subnet in ${local.private_azs[0]} for the NAT instance."
     }
   }
 }
@@ -155,7 +216,7 @@ resource "aws_route_table" "private" {
 resource "aws_route" "nat" {
   route_table_id         = aws_route_table.private.id
   destination_cidr_block = "0.0.0.0/0"
-  nat_gateway_id         = aws_nat_gateway.this.id
+  network_interface_id   = aws_instance.nat.primary_network_interface_id
 }
 
 resource "aws_route_table_association" "private" {
@@ -488,6 +549,6 @@ output "github_actions_policy_arn" {
   value       = aws_iam_policy.github_actions_db_tasks.arn
 }
 
-output "nat_gateway_id" {
-  value = aws_nat_gateway.this.id
+output "nat_instance_id" {
+  value = aws_instance.nat.id
 }
