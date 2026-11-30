@@ -106,8 +106,11 @@ if [ "$DB_TASK" = "bootstrap" ] || [ "$DB_TASK" = "populate" ]; then
   export BETTER_AUTH_SECRET
 fi
 
-# drizzle-kit and ts-node are devDependencies. A production NODE_ENV would skip them.
-NODE_ENV=development pnpm install --frozen-lockfile
+# restore only needs psql. The others need drizzle-kit and ts-node, which are
+# devDependencies: a production NODE_ENV would skip them.
+if [ "$DB_TASK" != "restore" ]; then
+  NODE_ENV=development pnpm install --frozen-lockfile
+fi
 
 case "$DB_TASK" in
   migrate)
@@ -127,6 +130,10 @@ case "$DB_TASK" in
     export NODE_ENV=test
     # dev-data prompts for an email on stdin. An empty answer skips that invite.
     (cd apps/api && echo "" | pnpm db:populate-dev)
+    ;;
+  restore)
+    : "${STAFF_EMAIL:?restore requires STAFF_EMAIL, the scholar email}"
+    EMAIL="$STAFF_EMAIL" bash scripts/restore-candidate.sh
     ;;
   *)
     echo "Unknown DB task: ${DB_TASK}" >&2
