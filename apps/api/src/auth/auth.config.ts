@@ -195,6 +195,8 @@ If you didn't request this, you can ignore this email.
         type: 'string',
         required: true,
         defaultValue: 'scholar', // Provide a default to avoid null
+        // Set from the invitation on signup, never from the request body.
+        input: false,
       },
     },
   },
