@@ -108,7 +108,9 @@ fi
 
 # restore only needs psql. The others need drizzle-kit and ts-node, which are
 # devDependencies: a production NODE_ENV would skip them.
+# restore skips corepack too, so it doesn't depend on the npm registry.
 if [ "$DB_TASK" != "restore" ]; then
+  corepack enable && corepack prepare pnpm@10.15.1 --activate
   NODE_ENV=development pnpm install --frozen-lockfile
 fi
 

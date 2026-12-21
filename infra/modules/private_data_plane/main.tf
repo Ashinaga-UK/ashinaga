@@ -119,9 +119,16 @@ resource "aws_subnet" "private" {
 
 # A NAT instance, not a managed NAT gateway. A gateway costs about $35 a month
 # per environment before data, which nearly doubled the bill. This t4g.nano is
-# about $3 a month plus its public IPv4. Only Resend and the CodeBuild package
-# installs leave through it: S3 uses the gateway endpoint and RDS stays in the VPC.
-# If the instance is lost, email sending stops; database traffic does not.
+# about $3 a month plus its Elastic IP.
+#
+# All App Runner egress and all in-VPC CodeBuild egress goes through it, except
+# S3 (gateway endpoint) and RDS (VPC-local). If it is down: email and Microsoft
+# SSO fail, and migrate/bootstrap/populate/restore fail, so API deploys stop.
+# Serving traffic and App Runner -> RDS are unaffected.
+#
+# Patching: the AMI is ignored after create, so the instance is never replaced
+# by a routine plan. Patch it with `dnf upgrade` over SSM Session Manager, or
+# replace it in a planned window with `terraform apply -replace=...aws_instance.nat`.
 data "aws_ssm_parameter" "nat_ami" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
 }
@@ -153,11 +160,42 @@ resource "aws_security_group" "nat" {
   }
 }
 
+# SSM only, so the box can be reached when iptables breaks. No key pair or SSH.
+# The instance reaches SSM through its own public IP, not through itself.
+resource "aws_iam_role" "nat" {
+  name = "${var.project_name}-nat-${var.environment}"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+
+  tags = {
+    Name        = "${var.project_name}-nat-${var.environment}"
+    Environment = var.environment
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "nat_ssm" {
+  role       = aws_iam_role.nat.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "nat" {
+  name = "${var.project_name}-nat-${var.environment}"
+  role = aws_iam_role.nat.name
+}
+
 resource "aws_instance" "nat" {
   ami                         = data.aws_ssm_parameter.nat_ami.value
   instance_type               = "t4g.nano"
   subnet_id                   = local.nat_public_subnet_id
   vpc_security_group_ids      = [aws_security_group.nat.id]
+  iam_instance_profile        = aws_iam_instance_profile.nat.name
   associate_public_ip_address = true
   source_dest_check           = false
   user_data_replace_on_change = true
@@ -194,6 +232,10 @@ resource "aws_instance" "nat" {
   }
 
   lifecycle {
+    # A user_data change replaces the instance. Build the new one first so the
+    # private route never points at a deleted ENI.
+    create_before_destroy = true
+
     # A new AL2023 release must not replace the instance on the next apply.
     ignore_changes = [ami]
 
@@ -201,6 +243,18 @@ resource "aws_instance" "nat" {
       condition     = contains(keys(local.public_subnet_by_az), local.private_azs[0])
       error_message = "No default public subnet in ${local.private_azs[0]} for the NAT instance."
     }
+  }
+}
+
+# A stable egress IP, so Resend, Microsoft or anyone else can allowlist it.
+# An auto-assigned public IP changes on every stop/start.
+resource "aws_eip" "nat" {
+  domain   = "vpc"
+  instance = aws_instance.nat.id
+
+  tags = {
+    Name        = "${var.project_name}-nat-${var.environment}"
+    Environment = var.environment
   }
 }
 
@@ -441,7 +495,7 @@ resource "aws_iam_role_policy" "codebuild" {
 
 resource "aws_codebuild_project" "db_tasks" {
   name           = local.codebuild_project
-  description    = "Runs database migrate, bootstrap, and populate inside the ${var.environment} private subnets"
+  description    = "Runs database migrate, bootstrap, populate, and restore inside the ${var.environment} private subnets"
   service_role   = aws_iam_role.codebuild.arn
   build_timeout  = 45
   queued_timeout = 15
