@@ -20,7 +20,7 @@ variable "vpc_cidr_block" {
 }
 
 variable "public_subnet_ids" {
-  description = "Default public subnet IDs. The NAT gateway is placed in one of these. Their route table is not modified."
+  description = "Default public subnet IDs. The NAT instance is placed in one of these. Their route table is not modified."
   type        = list(string)
 }
 
@@ -117,8 +117,42 @@ resource "aws_subnet" "private" {
   }
 }
 
-resource "aws_eip" "nat" {
-  domain = "vpc"
+# A NAT instance, not a managed NAT gateway. A gateway costs about $35 a month
+# per environment before data, which nearly doubled the bill. This t4g.nano is
+# about $3 a month plus its Elastic IP.
+#
+# All App Runner egress and all in-VPC CodeBuild egress goes through it, except
+# S3 (gateway endpoint) and RDS (VPC-local). If it is down: email and Microsoft
+# SSO fail, and migrate/bootstrap/populate/restore fail, so API deploys stop.
+# Serving traffic and App Runner -> RDS are unaffected.
+#
+# Patching: the AMI is ignored after create, so the instance is never replaced
+# by a routine plan. Patch it with `dnf upgrade` over SSM Session Manager, or
+# replace it in a planned window with `terraform apply -replace=...aws_instance.nat`.
+data "aws_ssm_parameter" "nat_ami" {
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+}
+
+resource "aws_security_group" "nat" {
+  name_prefix = "${var.project_name}-nat-${var.environment}-"
+  description = "NAT instance for the ${var.environment} private subnets"
+  vpc_id      = var.vpc_id
+
+  ingress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = var.private_subnet_cidrs
+    description = "Traffic from the ${var.environment} private subnets"
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+    description = "Forwarded traffic to the internet"
+  }
 
   tags = {
     Name        = "${var.project_name}-nat-${var.environment}"
@@ -126,9 +160,71 @@ resource "aws_eip" "nat" {
   }
 }
 
-resource "aws_nat_gateway" "this" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = local.nat_public_subnet_id
+# SSM only, so the box can be reached when iptables breaks. No key pair or SSH.
+# The instance reaches SSM through its own public IP, not through itself.
+resource "aws_iam_role" "nat" {
+  name = "${var.project_name}-nat-${var.environment}"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+
+  tags = {
+    Name        = "${var.project_name}-nat-${var.environment}"
+    Environment = var.environment
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "nat_ssm" {
+  role       = aws_iam_role.nat.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "nat" {
+  name = "${var.project_name}-nat-${var.environment}"
+  role = aws_iam_role.nat.name
+}
+
+resource "aws_instance" "nat" {
+  ami                         = data.aws_ssm_parameter.nat_ami.value
+  instance_type               = "t4g.nano"
+  subnet_id                   = local.nat_public_subnet_id
+  vpc_security_group_ids      = [aws_security_group.nat.id]
+  iam_instance_profile        = aws_iam_instance_profile.nat.name
+  associate_public_ip_address = true
+  source_dest_check           = false
+  user_data_replace_on_change = true
+
+  # iptables-services loads its own REJECT rules on start, so flush after starting
+  # it and save. The security group above is the only filter.
+  user_data = <<-EOT
+    #!/bin/bash
+    set -euo pipefail
+    dnf install -y iptables-services
+    echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-nat.conf
+    sysctl --system
+    systemctl enable --now iptables
+    IFACE=$(ip route show default | awk '{print $5; exit}')
+    iptables -F
+    iptables -t nat -F
+    iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
+    service iptables save
+  EOT
+
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 8
+    encrypted   = true
+  }
 
   tags = {
     Name        = "${var.project_name}-nat-${var.environment}"
@@ -136,10 +232,29 @@ resource "aws_nat_gateway" "this" {
   }
 
   lifecycle {
+    # A user_data change replaces the instance. Build the new one first so the
+    # private route never points at a deleted ENI.
+    create_before_destroy = true
+
+    # A new AL2023 release must not replace the instance on the next apply.
+    ignore_changes = [ami]
+
     precondition {
       condition     = contains(keys(local.public_subnet_by_az), local.private_azs[0])
-      error_message = "No default public subnet in ${local.private_azs[0]} for the NAT gateway."
+      error_message = "No default public subnet in ${local.private_azs[0]} for the NAT instance."
     }
+  }
+}
+
+# A stable egress IP, so Resend, Microsoft or anyone else can allowlist it.
+# An auto-assigned public IP changes on every stop/start.
+resource "aws_eip" "nat" {
+  domain   = "vpc"
+  instance = aws_instance.nat.id
+
+  tags = {
+    Name        = "${var.project_name}-nat-${var.environment}"
+    Environment = var.environment
   }
 }
 
@@ -155,7 +270,7 @@ resource "aws_route_table" "private" {
 resource "aws_route" "nat" {
   route_table_id         = aws_route_table.private.id
   destination_cidr_block = "0.0.0.0/0"
-  nat_gateway_id         = aws_nat_gateway.this.id
+  network_interface_id   = aws_instance.nat.primary_network_interface_id
 }
 
 resource "aws_route_table_association" "private" {
@@ -380,7 +495,7 @@ resource "aws_iam_role_policy" "codebuild" {
 
 resource "aws_codebuild_project" "db_tasks" {
   name           = local.codebuild_project
-  description    = "Runs database migrate, bootstrap, and populate inside the ${var.environment} private subnets"
+  description    = "Runs database migrate, bootstrap, populate, and restore inside the ${var.environment} private subnets"
   service_role   = aws_iam_role.codebuild.arn
   build_timeout  = 45
   queued_timeout = 15
@@ -488,6 +603,6 @@ output "github_actions_policy_arn" {
   value       = aws_iam_policy.github_actions_db_tasks.arn
 }
 
-output "nat_gateway_id" {
-  value = aws_nat_gateway.this.id
+output "nat_instance_id" {
+  value = aws_instance.nat.id
 }

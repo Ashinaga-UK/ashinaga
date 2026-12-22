@@ -8,6 +8,7 @@ const betterAuthConfig = (betterAuth as jest.Mock).mock.calls[0][0] as {
   trustedOrigins: (
     request?: { headers: { get: (name: string) => string | null } } | null
   ) => string[];
+  user: { additionalFields: { userType: { input?: boolean } } };
 };
 
 // Mock the database connection
@@ -34,6 +35,10 @@ jest.mock('better-auth/plugins', () => ({
 }));
 
 describe('Auth Configuration', () => {
+  it('does not let clients set userType', () => {
+    expect(betterAuthConfig.user.additionalFields.userType.input).toBe(false);
+  });
+
   let mockDb: ReturnType<typeof getDatabase>;
 
   beforeEach(() => {
