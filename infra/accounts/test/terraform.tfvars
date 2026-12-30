@@ -27,6 +27,11 @@ publicly_accessible          = true
 # The same pairs are duplicated in scripts/start-db-task.sh.
 private_subnet_cidrs         = ["172.31.200.0/24", "172.31.201.0/24"]
 
+# Lets the deploy, bootstrap, populate and restore workflows start the in-VPC
+# CodeBuild task. Without it they fall back to the runner, which fails once the
+# database is locked.
+github_actions_role_name = "GithubActionsDeployRole"
+
 # App Runner configuration - same as playground for test
 app_runner_cpu    = "0.25 vCPU"
 app_runner_memory = "0.5 GB"
