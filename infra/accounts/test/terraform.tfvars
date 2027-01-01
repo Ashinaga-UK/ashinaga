@@ -12,12 +12,13 @@ db_instance_class        = "db.t4g.micro"
 db_allocated_storage     = 20
 db_max_allocated_storage = 100
 
-# Stays reachable from the internet until the attended lock apply.
-# That apply sets lock_database_network and apply_db_changes_immediately to true,
-# after the VPC connector and CodeBuild task have been proven. Then set
-# apply_db_changes_immediately back to false. Do not set storage_encrypted here.
-lock_database_network        = false
-apply_db_changes_immediately = false
+# Locked: private, and only the App Runner connector and CodeBuild database
+# tasks can reach 5432. Proven on test 2027-01-01 (deploy 53161835973 migrated
+# from 172.31.201.78; invite email sent through the NAT).
+# apply_db_changes_immediately goes back to false in the follow-up PR once the
+# publicly_accessible change has applied. Do not set storage_encrypted here.
+lock_database_network        = true
+apply_db_changes_immediately = true
 db_ingress_cidr_blocks       = ["0.0.0.0/0"]
 publicly_accessible          = true
 # CONFIRM before apply. Live subnet CIDRs could not be read from this machine,
