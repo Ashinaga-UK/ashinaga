@@ -118,8 +118,9 @@ resource "aws_subnet" "private" {
 }
 
 # A NAT instance, not a managed NAT gateway. A gateway costs about $35 a month
-# per environment before data, which nearly doubled the bill. This t4g.nano is
-# about $3 a month plus its Elastic IP.
+# per environment before data, which nearly doubled the bill. This t4g.micro is
+# about $6 a month plus its Elastic IP. Not a t4g.nano: with 412 MB usable, dnf
+# is OOM-killed loading the AL2023 repo metadata and the NAT never comes up.
 #
 # All App Runner egress and all in-VPC CodeBuild egress goes through it, except
 # S3 (gateway endpoint) and RDS (VPC-local). If it is down: email and Microsoft
@@ -192,7 +193,7 @@ resource "aws_iam_instance_profile" "nat" {
 
 resource "aws_instance" "nat" {
   ami                         = data.aws_ssm_parameter.nat_ami.value
-  instance_type               = "t4g.nano"
+  instance_type               = "t4g.micro"
   subnet_id                   = local.nat_public_subnet_id
   vpc_security_group_ids      = [aws_security_group.nat.id]
   iam_instance_profile        = aws_iam_instance_profile.nat.name
@@ -205,7 +206,7 @@ resource "aws_instance" "nat" {
   user_data = <<-EOT
     #!/bin/bash
     set -euo pipefail
-    dnf install -y iptables-services
+    dnf install -y --setopt=install_weak_deps=False iptables-services
     echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-nat.conf
     sysctl --system
     systemctl enable --now iptables
