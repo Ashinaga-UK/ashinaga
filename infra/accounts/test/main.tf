@@ -192,17 +192,23 @@ resource "aws_db_subnet_group" "postgres" {
 
 # RDS PostgreSQL instance
 resource "aws_db_instance" "postgres" {
-  identifier                  = "${var.project_name}-postgres-${var.environment}"
-  allocated_storage           = var.db_allocated_storage
-  max_allocated_storage       = var.db_max_allocated_storage
-  storage_type                = "gp3"
-  engine                      = "postgres"
-  engine_version              = "17"
-  instance_class              = var.db_instance_class
-  db_name                     = var.db_name
-  username                    = var.db_username
-  password                    = module.db_password.secret_value
-  publicly_accessible         = var.lock_database_network ? false : var.publicly_accessible
+  identifier            = "${var.project_name}-postgres-${var.environment}"
+  allocated_storage     = var.db_allocated_storage
+  max_allocated_storage = var.db_max_allocated_storage
+  storage_type          = "gp3"
+  engine                = "postgres"
+  engine_version        = "17"
+  instance_class        = var.db_instance_class
+  db_name               = var.db_name
+  username              = var.db_username
+  password              = module.db_password.secret_value
+  publicly_accessible   = var.lock_database_network ? false : var.publicly_accessible
+
+  # Encryption at rest cannot be switched on in place. It is turned on by
+  # restoring an encrypted snapshot copy under this identifier: see
+  # infra/scripts/encrypt-rds.sh. Changing storage_encrypted forces a new instance.
+  storage_encrypted           = var.db_storage_encrypted
+  snapshot_identifier         = var.db_restore_snapshot_identifier
   apply_immediately           = var.apply_db_changes_immediately
   allow_major_version_upgrade = true
 
@@ -220,8 +226,9 @@ resource "aws_db_instance" "postgres" {
   # Proper lifecycle management
   lifecycle {
     ignore_changes = [
-      password,       # Don't recreate if password changes
-      engine_version, # RDS applies minor upgrades itself; bump major versions deliberately
+      password,            # Don't recreate if password changes
+      snapshot_identifier, # Only read at create; never replace the restored instance over it
+      engine_version,      # RDS applies minor upgrades itself; bump major versions deliberately
     ]
   }
 
