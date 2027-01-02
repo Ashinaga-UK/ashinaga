@@ -12,11 +12,12 @@ db_instance_class        = "db.t4g.small" # 2 vCPU, 2GB RAM (Graviton); avg CPU 
 db_allocated_storage     = 100            # 100GB initial storage
 db_max_allocated_storage = 1000           # Up to 1TB auto-scaling
 
-# Stays reachable from the internet until the attended lock apply.
-# That apply sets lock_database_network and apply_db_changes_immediately to true,
-# after the VPC connector and CodeBuild task have been proven. Then set
-# apply_db_changes_immediately back to false. Do not set storage_encrypted here.
-lock_database_network        = false
+# Locked: private, and only the App Runner connector and CodeBuild database
+# tasks can reach 5432. Proven on prod 2027-01-02 (invite email sent through
+# the NAT; deploy 53306062840 migrated from inside the private subnets).
+# The lock applied on 2027-01-02, so RDS changes wait for the maintenance
+# window again. Do not set storage_encrypted here.
+lock_database_network        = true
 apply_db_changes_immediately = false
 db_ingress_cidr_blocks       = ["0.0.0.0/0"]
 publicly_accessible          = true

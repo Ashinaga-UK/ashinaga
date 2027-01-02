@@ -151,3 +151,7 @@ cd packages/ui && pnpm build-storybook
 ### Remote Caching
 
 See Turborepo's [Remote Caching](https://turborepo.com/docs/core-concepts/remote-caching) documentation for more information.
+
+## License
+
+The code is released under the [MIT License](./LICENSE). The licence does not cover the Ashinaga name or logos.
