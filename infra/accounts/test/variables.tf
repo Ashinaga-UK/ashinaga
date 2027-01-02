@@ -123,3 +123,14 @@ variable "github_actions_role_name" {
   type        = string
   default     = ""
 }
+variable "db_storage_encrypted" {
+  description = "Encrypt RDS storage at rest with the aws/rds KMS key. Changing it forces a new instance, so it is only turned on through infra/scripts/encrypt-rds.sh."
+  type        = bool
+  default     = false
+}
+
+variable "db_restore_snapshot_identifier" {
+  description = "Encrypted snapshot the current instance was restored from. Only read at create; set by infra/scripts/encrypt-rds.sh."
+  type        = string
+  default     = null
+}
