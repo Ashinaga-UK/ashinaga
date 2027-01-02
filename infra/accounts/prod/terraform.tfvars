@@ -15,10 +15,10 @@ db_max_allocated_storage = 1000           # Up to 1TB auto-scaling
 # Locked: private, and only the App Runner connector and CodeBuild database
 # tasks can reach 5432. Proven on prod 2027-01-02 (invite email sent through
 # the NAT; deploy 53306062840 migrated from inside the private subnets).
-# apply_db_changes_immediately goes back to false once this has applied.
-# Do not set storage_encrypted here.
+# The lock applied on 2027-01-02, so RDS changes wait for the maintenance
+# window again. Do not set storage_encrypted here.
 lock_database_network        = true
-apply_db_changes_immediately = true
+apply_db_changes_immediately = false
 db_ingress_cidr_blocks       = ["0.0.0.0/0"]
 publicly_accessible          = true
 # CONFIRM before apply. Live subnet CIDRs could not be read from this machine,
