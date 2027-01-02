@@ -23,6 +23,10 @@ on:
       - 'apps/api/**'
       - 'packages/**'
       - '.github/workflows/deploy-api.yml'
+      - 'scripts/start-db-task.sh'
+      - 'scripts/assert-app-runner-vpc-egress.sh'
+      - 'infra/modules/private_data_plane/run-task.sh'
+      - 'infra/modules/private_data_plane/buildspec.yml'
   workflow_dispatch:
     inputs:
       environment:
@@ -80,6 +84,9 @@ jobs:
         role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
         aws-region: ${{ env.AWS_REGION }}
 
+    - name: Require VPC egress once database tasks run in the VPC
+      run: ./scripts/assert-app-runner-vpc-egress.sh "${{ needs.determine-environment.outputs.environment }}"
+
     - name: Login to Amazon ECR
       id: login-ecr
       uses: aws-actions/amazon-ecr-login@v2
@@ -121,7 +128,24 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y postgresql-client
 
+    - name: Run database migrations in the VPC
+      id: db_task
+      run: |
+        ENVIRONMENT="${{ needs.determine-environment.outputs.environment }}"
+        set +e
+        ./scripts/start-db-task.sh "$ENVIRONMENT" migrate
+        status=$?
+        set -e
+        if [ "$status" -eq 0 ]; then
+          echo "ran=codebuild" >> "$GITHUB_OUTPUT"
+        elif [ "$status" -eq 42 ]; then
+          echo "ran=runner" >> "$GITHUB_OUTPUT"
+        else
+          exit "$status"
+        fi
+
     - name: Run database migrations
+      if: steps.db_task.outputs.ran == 'runner'
       run: |
         ENVIRONMENT="${{ needs.determine-environment.outputs.environment }}"
         
@@ -168,8 +192,6 @@ jobs:
         
         # Install dependencies (only if package.json changed)
         pnpm install --frozen-lockfile
-        
-        # Database is now permanently publicly accessible for debugging purposes
         
         # Run migrations
         echo "Running database migrations..."
@@ -288,6 +310,8 @@ jobs:
 
     - name: Update App Runner service
       id: apprunner_update
+      env:
+        VERCEL_PREVIEW_ORIGIN_PATTERN: ${{ vars.VERCEL_PREVIEW_ORIGIN_PATTERN }}
       run: |
         # This step:
         # 1. Fetches latest secrets from AWS Secrets Manager (GitHub Actions is the source of truth for secrets)
@@ -390,12 +414,16 @@ jobs:
           CORS_ORIGINS="https://staff-test.ashinaga-uk.org,https://scholar-test.ashinaga-uk.org,http://localhost:4001,http://localhost:4002"
           STAFF_APP_URL="https://staff-test.ashinaga-uk.org"
           SCHOLAR_APP_URL="https://scholar-test.ashinaga-uk.org"
+          # Test only. Empty rejects every *.vercel.app origin. Set the GitHub
+          # environment variable VERCEL_PREVIEW_ORIGIN_PATTERN to this team's preview regex.
+          PREVIEW_ORIGIN_PATTERN="${VERCEL_PREVIEW_ORIGIN_PATTERN:-}"
         else
           NODE_ENV="production"
           BETTER_AUTH_URL="https://api.ashinaga-uk.org"
-          CORS_ORIGINS="https://staff.ashinaga-uk.org,https://scholar.ashinaga-uk.org,http://localhost:4001,http://localhost:4002"
+          CORS_ORIGINS="https://staff.ashinaga-uk.org,https://scholar.ashinaga-uk.org"
           STAFF_APP_URL="https://staff.ashinaga-uk.org"
           SCHOLAR_APP_URL="https://scholar.ashinaga-uk.org"
+          PREVIEW_ORIGIN_PATTERN=""
         fi
 
         # Build the App Runner configuration JSON using jq for proper escaping
@@ -410,6 +438,7 @@ jobs:
           --arg auth_secret "$BETTER_AUTH_SECRET" \
           --arg auth_url "$BETTER_AUTH_URL" \
           --arg cors_origins "$CORS_ORIGINS" \
+          --arg preview_origin_pattern "$PREVIEW_ORIGIN_PATTERN" \
           --arg resend_api_key "$RESEND_API_KEY" \
           --arg cron_secret "${CRON_SECRET:-}" \
           --arg email_from "noreply@ashinaga-uk.org" \
@@ -435,6 +464,7 @@ jobs:
                   "BETTER_AUTH_SECRET": $auth_secret,
                   "BETTER_AUTH_URL": $auth_url,
                   "CORS_ORIGINS": $cors_origins,
+                  "VERCEL_PREVIEW_ORIGIN_PATTERN": $preview_origin_pattern,
                   "RESEND_API_KEY": $resend_api_key,
                   "CRON_SECRET": $cron_secret,
                   "NOTIFICATION_REMINDER_DAYS": "2",
@@ -617,7 +647,8 @@ jobs:
         # Get service URL
         SERVICE_URL=$(aws apprunner describe-service --service-arn ${SERVICE_ARN} --query "Service.ServiceUrl" --output text)
         echo "Deployment complete! Service available at: https://${SERVICE_URL}"
-        
+        ./scripts/assert-app-runner-vpc-egress.sh "$ENVIRONMENT"
+
         # Add to job summary
         echo "## 🚀 Deployment Complete" >> $GITHUB_STEP_SUMMARY
         echo "- **Environment**: ${ENVIRONMENT}" >> $GITHUB_STEP_SUMMARY  

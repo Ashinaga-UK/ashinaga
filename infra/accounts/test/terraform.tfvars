@@ -12,11 +12,26 @@ db_instance_class        = "db.t4g.micro"
 db_allocated_storage     = 20
 db_max_allocated_storage = 100
 
-# Database security - TEMPORARILY OPEN FOR DEBUGGING
-db_ingress_cidr_blocks = [
-  "0.0.0.0/0" # Allow all IPs for debugging
-]
-publicly_accessible = true # Temporarily public for debugging
+# Locked: private, and only the App Runner connector and CodeBuild database
+# tasks can reach 5432. Proven on test 2027-01-01 (deploy 53161835973 migrated
+# from 172.31.201.78; invite email sent through the NAT).
+# The lock applied on 2027-01-01, so RDS changes wait for the maintenance
+# window again. Do not set storage_encrypted here.
+lock_database_network        = true
+apply_db_changes_immediately = false
+db_ingress_cidr_blocks       = ["0.0.0.0/0"]
+publicly_accessible          = true
+# CONFIRM before apply. Live subnet CIDRs could not be read from this machine,
+# so these blocks assume the standard default VPC 172.31.0.0/16.
+# Test: 172.31.200.0/24 and 172.31.201.0/24.
+# Prod: 172.31.210.0/24 and 172.31.211.0/24 (infra/accounts/prod/terraform.tfvars).
+# The same pairs are duplicated in scripts/start-db-task.sh.
+private_subnet_cidrs         = ["172.31.200.0/24", "172.31.201.0/24"]
+
+# Lets the deploy, bootstrap, populate and restore workflows start the in-VPC
+# CodeBuild task. Without it they fall back to the runner, which fails once the
+# database is locked.
+github_actions_role_name = "GithubActionsDeployRole"
 
 # App Runner configuration - same as playground for test
 app_runner_cpu    = "0.25 vCPU"

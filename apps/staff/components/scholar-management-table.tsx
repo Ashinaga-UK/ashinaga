@@ -3,6 +3,7 @@
 import {
   AlertCircle,
   Archive,
+  ArchiveRestore,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -15,7 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   downloadAllScholarsCSV,
   type GetScholarsParams,
@@ -25,7 +26,7 @@ import {
   type Scholar,
   type ScholarFilterOptions,
 } from '../lib/api-client';
-import { useArchiveScholar, useDeleteScholar } from '../lib/hooks/use-queries';
+import { useArchiveScholar, useDeleteScholar, useRestoreScholar } from '../lib/hooks/use-queries';
 import { BulkTaskAssignment } from './bulk-task-assignment';
 import { StaleActivityBadge } from './stale-activity-badge';
 import { TaskAssignment } from './task-assignment';
@@ -44,6 +45,7 @@ import {
 import { Input } from './ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
+import { useToast } from './ui/use-toast';
 
 function programStageFromSearch(value: string | null): 'all' | 'prep_year' | 'scholar' {
   return value === 'prep_year' || value === 'scholar' ? value : 'all';
@@ -86,8 +88,12 @@ export function ScholarManagementTable({
   >('all');
   const [loginActivityFilter, setLoginActivityFilter] = useState<'all' | 'stale'>('all');
   const [exportingCsv, setExportingCsv] = useState(false);
+  const { toast } = useToast();
   const archiveScholar = useArchiveScholar();
+  const restoreScholar = useRestoreScholar();
   const deleteScholar = useDeleteScholar();
+  const lifecycleInFlight = useRef(false);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
 
   // Filter options from API
   const [filterOptions, setFilterOptions] = useState<ScholarFilterOptions>({
@@ -108,11 +114,18 @@ export function ScholarManagementTable({
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearchTerm(searchTerm);
-      setCurrentPage(1); // Reset to first page on search
     }, 500);
 
     return () => clearTimeout(timer);
   }, [searchTerm]);
+
+  // Reset to page 1 when the applied (debounced) search term changes. Still runs
+  // once on mount; harmless because currentPage starts at 1. Avoids the old
+  // pattern of resetting on every searchTerm keystroke / debounce tick (~500ms
+  // after load), which raced with Next-page clicks.
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [debouncedSearchTerm]);
 
   const scholarListFilterKey = `${programFilter}|${yearFilter}|${universityFilter}|${statusFilter}|${programStageFilter}|${platformSetupFilter}|${taskProgressFilter}|${loginActivityFilter}`;
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset pagination when program/year/university/status filters change
@@ -144,6 +157,11 @@ export function ScholarManagementTable({
       const response = await getScholars(params);
       setScholars(response.data);
       setPagination(response.pagination);
+      // The current page can disappear after archive/delete/restore empties it; step back
+      // to the last page that still exists (the effect then refetches).
+      if (response.data.length === 0 && currentPage > 1) {
+        setCurrentPage(Math.max(1, Math.min(currentPage - 1, response.pagination.totalPages)));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load scholars');
       console.error('Error fetching scholars:', err);
@@ -207,32 +225,88 @@ export function ScholarManagementTable({
     }
   };
 
-  const handleArchive = async (scholarId: string, scholarName: string) => {
-    if (!confirm(`Archive "${scholarName}"? They will be hidden from the default list.`)) return;
+  /**
+   * Single entry point for archive / restore / delete (ASH-146). A ref guards against a
+   * second submit before React has re-rendered with `lifecycleBusy`; the state disables the
+   * menu items. The busy check runs before `confirm()` so a rapid second click never even
+   * prompts.
+   */
+  const runLifecycleAction = async ({
+    scholarId,
+    confirmMessage,
+    mutate,
+    onSuccess,
+    failureTitle,
+  }: {
+    scholarId: string;
+    confirmMessage: string;
+    mutate: (scholarId: string) => Promise<unknown>;
+    onSuccess: { title: string; description: string };
+    failureTitle: string;
+  }) => {
+    if (lifecycleInFlight.current) return;
+    if (!confirm(confirmMessage)) return;
+
+    lifecycleInFlight.current = true;
+    setLifecycleBusy(true);
     try {
-      await archiveScholar.mutateAsync(scholarId);
-      await fetchScholars();
+      await mutate(scholarId);
+      toast(onSuccess);
     } catch (e) {
       console.error(e);
-      alert('Failed to archive. Please try again.');
+      toast({
+        title: failureTitle,
+        description: e instanceof Error ? e.message : 'Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      // Always resync with the server (even on failure) and drop the acted-on row from the
+      // bulk selection so it can't be assigned a task after being deleted/archived.
+      setSelectedScholars((prev) => prev.filter((id) => id !== scholarId));
+      try {
+        await fetchScholars();
+      } finally {
+        lifecycleInFlight.current = false;
+        setLifecycleBusy(false);
+      }
     }
   };
 
-  const handleDelete = async (scholarId: string, scholarName: string) => {
-    if (
-      !confirm(
-        `Permanently delete "${scholarName}"? This cannot be undone. All goals, tasks, and documents will be removed.`
-      )
-    )
-      return;
-    try {
-      await deleteScholar.mutateAsync(scholarId);
-      await fetchScholars();
-    } catch (e) {
-      console.error(e);
-      alert('Failed to delete. Please try again.');
-    }
-  };
+  const handleArchive = (scholarId: string, scholarName: string) =>
+    runLifecycleAction({
+      scholarId,
+      confirmMessage: `Archive "${scholarName}"? They will be hidden from the default list.`,
+      mutate: archiveScholar.mutateAsync,
+      onSuccess: {
+        title: 'Scholar archived',
+        description: `${scholarName} is hidden from the default list.`,
+      },
+      failureTitle: 'Could not archive scholar',
+    });
+
+  const handleRestore = (scholarId: string, scholarName: string) =>
+    runLifecycleAction({
+      scholarId,
+      confirmMessage: `Restore "${scholarName}"? Their status will be set to Active and they will leave the Archived list.`,
+      mutate: restoreScholar.mutateAsync,
+      onSuccess: {
+        title: 'Scholar restored',
+        description: `${scholarName} is active again.`,
+      },
+      failureTitle: 'Could not restore scholar',
+    });
+
+  const handleDelete = (scholarId: string, scholarName: string) =>
+    runLifecycleAction({
+      scholarId,
+      confirmMessage: `Permanently delete "${scholarName}"? This cannot be undone. All goals, tasks, and documents will be removed.`,
+      mutate: deleteScholar.mutateAsync,
+      onSuccess: {
+        title: 'Scholar deleted',
+        description: `${scholarName} was permanently deleted.`,
+      },
+      failureTitle: 'Could not delete scholar',
+    });
 
   const handleSelectAll = (checked: boolean) => {
     if (checked) {
@@ -344,7 +418,7 @@ export function ScholarManagementTable({
           value={statusFilter}
           onValueChange={(v) => setStatusFilter(v as typeof statusFilter)}
         >
-          <SelectTrigger>
+          <SelectTrigger aria-label="Status">
             <SelectValue placeholder="Status" />
           </SelectTrigger>
           <SelectContent>
@@ -560,23 +634,27 @@ export function ScholarManagementTable({
                       <Eye className="h-4 w-4 mr-2" />
                       View Profile
                     </DropdownMenuItem>
-                    {scholar.status !== 'archived' && (
+                    {scholar.status !== 'archived' ? (
                       <DropdownMenuItem
-                        onClick={(e) => {
-                          e.preventDefault();
-                          handleArchive(scholar.id, scholar.name);
-                        }}
+                        disabled={lifecycleBusy}
+                        onSelect={() => handleArchive(scholar.id, scholar.name)}
                       >
                         <Archive className="h-4 w-4 mr-2" />
                         Archive
                       </DropdownMenuItem>
+                    ) : (
+                      <DropdownMenuItem
+                        disabled={lifecycleBusy}
+                        onSelect={() => handleRestore(scholar.id, scholar.name)}
+                      >
+                        <ArchiveRestore className="h-4 w-4 mr-2" />
+                        Restore
+                      </DropdownMenuItem>
                     )}
                     <DropdownMenuItem
                       className="text-red-600 focus:text-red-600"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        handleDelete(scholar.id, scholar.name);
-                      }}
+                      disabled={lifecycleBusy}
+                      onSelect={() => handleDelete(scholar.id, scholar.name)}
                     >
                       <Trash2 className="h-4 w-4 mr-2" />
                       Delete
@@ -794,7 +872,11 @@ export function ScholarManagementTable({
                       />
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="sm">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Actions for ${scholar.name}`}
+                          >
                             <MoreHorizontal className="h-4 w-4" />
                           </Button>
                         </DropdownMenuTrigger>
@@ -803,23 +885,27 @@ export function ScholarManagementTable({
                             <Eye className="h-4 w-4 mr-2" />
                             View Profile
                           </DropdownMenuItem>
-                          {scholar.status !== 'archived' && (
+                          {scholar.status !== 'archived' ? (
                             <DropdownMenuItem
-                              onClick={(e) => {
-                                e.preventDefault();
-                                handleArchive(scholar.id, scholar.name);
-                              }}
+                              disabled={lifecycleBusy}
+                              onSelect={() => handleArchive(scholar.id, scholar.name)}
                             >
                               <Archive className="h-4 w-4 mr-2" />
                               Archive
                             </DropdownMenuItem>
+                          ) : (
+                            <DropdownMenuItem
+                              disabled={lifecycleBusy}
+                              onSelect={() => handleRestore(scholar.id, scholar.name)}
+                            >
+                              <ArchiveRestore className="h-4 w-4 mr-2" />
+                              Restore
+                            </DropdownMenuItem>
                           )}
                           <DropdownMenuItem
                             className="text-red-600 focus:text-red-600"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              handleDelete(scholar.id, scholar.name);
-                            }}
+                            disabled={lifecycleBusy}
+                            onSelect={() => handleDelete(scholar.id, scholar.name)}
                           >
                             <Trash2 className="h-4 w-4 mr-2" />
                             Delete

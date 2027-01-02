@@ -36,16 +36,40 @@ jobs:
       contents: read
 
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # Runs in CodeBuild inside the VPC once it is applied. Exit 42 means it is not
+      # applied and the database is still public, so the runner does it instead.
+      - name: Restore candidate in VPC
+        id: db_task
+        env:
+          EMAIL: ${{ github.event.inputs.email }}
+        run: |
+          set +e
+          ./scripts/start-db-task.sh "${{ github.event.inputs.environment }}" restore "$EMAIL"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "ran=codebuild" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 42 ]; then
+            echo "ran=runner" >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+
       - name: Install PostgreSQL client
+        if: steps.db_task.outputs.ran == 'runner'
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
       - name: Get database connection
+        if: steps.db_task.outputs.ran == 'runner'
         run: |
           ENVIRONMENT="${{ github.event.inputs.environment }}"
           DB_IDENTIFIER="ashinaga-postgres-${ENVIRONMENT}"
@@ -94,28 +118,7 @@ jobs:
           echo "Database name: ${DB_NAME}"
 
       - name: Restore candidate
+        if: steps.db_task.outputs.ran == 'runner'
         env:
           EMAIL: ${{ github.event.inputs.email }}
-          PGSSLMODE: require
-        run: |
-          if [[ ! "$EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-            echo "ERROR: Invalid email format"
-            exit 1
-          fi
-
-          export PGPASSWORD="$DB_PASSWORD"
-          # Email already matched the pattern above, so it cannot break out of this literal.
-          QUOTED="${EMAIL//\'/\'\'}"
-
-          echo "Looking up ${EMAIL}"
-          psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -c \
-            "SELECT u.id, u.email, u.name, u.user_type, s.id AS scholar_id, s.program_stage FROM \"user\" u LEFT JOIN scholars s ON s.user_id = u.id WHERE lower(trim(u.email)) = lower(trim('${QUOTED}'));"
-
-          echo "Restoring as a Prep Year candidate when the login exists and the profile does not"
-          RESTORED=$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -tA -c \
-            "INSERT INTO scholars (user_id, status, program, year, university, start_date, program_stage) SELECT u.id, 'active', 'TBD', 'TBD', 'TBD', NOW(), 'prep_year' FROM \"user\" u WHERE lower(trim(u.email)) = lower(trim('${QUOTED}')) AND u.user_type = 'scholar' AND NOT EXISTS (SELECT 1 FROM scholars s WHERE s.user_id = u.id) RETURNING id;")
-          if [ -z "$RESTORED" ]; then
-            echo "ERROR: nothing was restored. The account is missing, is not a scholar, or already has a profile."
-            exit 1
-          fi
-          echo "Restored scholar id: ${RESTORED}"
+        run: ./scripts/restore-candidate.sh

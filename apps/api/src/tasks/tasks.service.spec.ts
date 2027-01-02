@@ -19,13 +19,16 @@ describe('TasksService', () => {
     notifyTaskAssigned: jest.Mock;
   };
 
+  // Relative to now so this task never becomes overdue as the calendar moves on.
+  const futureDue = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+
   const createdTask = {
     id: 'task-1',
     title: 'Submit transcript',
     description: 'Upload the file',
     type: 'document_upload',
     priority: 'medium',
-    dueDate: new Date('2026-12-31'),
+    dueDate: futureDue,
     phase: 'english',
     assignmentGroupId: null,
     requiresResponse: false,
@@ -123,7 +126,7 @@ describe('TasksService', () => {
         title: 'Submit transcript',
         description: 'Upload the file',
         type: 'document_upload',
-        dueDate: '2026-12-31',
+        dueDate: futureDue.toISOString().slice(0, 10),
         scholarId: 'scholar-1',
         phase: 'English',
       },
